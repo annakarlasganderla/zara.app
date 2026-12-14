@@ -1,0 +1,62 @@
+{
+  "frameWidth": 48,
+  "frameHeight": 48,
+  "animations": {
+    "idle": {
+      "label": "Parada (piscando)",
+      "row": 0,
+      "frames": 6,
+      "fps": 6,
+      "loop": true
+    },
+    "walk": {
+      "label": "Andando",
+      "row": 1,
+      "frames": 6,
+      "fps": 9,
+      "loop": true
+    },
+    "run": {
+      "label": "Correndo",
+      "row": 2,
+      "frames": 6,
+      "fps": 12,
+      "loop": true
+    },
+    "sit": {
+      "label": "Sentada",
+      "row": 3,
+      "frames": 4,
+      "fps": 4,
+      "loop": true
+    },
+    "sleep": {
+      "label": "Dormindo",
+      "row": 4,
+      "frames": 4,
+      "fps": 3,
+      "loop": true
+    },
+    "jump": {
+      "label": "Pulando",
+      "row": 5,
+      "frames": 6,
+      "fps": 9,
+      "loop": false
+    },
+    "play": {
+      "label": "Brincando com as patas",
+      "row": 6,
+      "frames": 6,
+      "fps": 9,
+      "loop": true
+    },
+    "stretch": {
+      "label": "Espreguicando",
+      "row": 7,
+      "frames": 6,
+      "fps": 6,
+      "loop": false
+    }
+  }
+}

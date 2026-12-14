@@ -1,0 +1,10 @@
+# app compilado (gerado pelo build.sh)
+Zara.app/
+*.dSYM/
+
+# fotos de referência da Zara (fora do repositório público)
+assets/ref_*.jpg
+
+# sistema / python
+.DS_Store
+__pycache__/
