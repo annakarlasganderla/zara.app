@@ -33,10 +33,29 @@ Regras de segurança:
 
 Na primeira vez, o macOS vai pedir permissão para a Zara acessar a pasta Mesa. Clique em Permitir.
 
+## Pomodoro com a Zara
+Menu 🐾 → **Começar foco**. A Zara vai para um canto da tela e fica sentadinha (às vezes tira uma soneca)
+enquanto você foca: não corre atrás do cursor nem arruma a Mesa. O tempo que falta aparece na barra de menus (🐾 24:59).
+Quando o foco acaba, toca um som e começa a pausa: ela pula de alegria e passa a brincar e correr pela tela (🎾 04:59).
+No fim da pausa ela pergunta se vocês voltam a focar. A cada 4 focos vem uma pausa longa.
+Se você clicar nela durante o foco, ela pede silêncio e mostra quanto falta.
+
+## Vários monitores
+Com monitores lado a lado, a Zara passeia por todos eles: atravessa de uma tela para a outra andando ou correndo,
+e se o chão do outro monitor for mais baixo, ela pula para baixo. Se um monitor for desconectado, ela volta para a tela principal.
+Dá para desligar em Preferências → Geral.
+
+## Preferências
+Menu 🐾 → **Preferências…** (⌘,) abre uma janela em SwiftUI com 4 abas:
+- **Geral:** tamanho, velocidade, correr atrás do cursor, seguir o mouse sempre, passear por todos os monitores e abrir junto com o Mac (macOS 13+).
+- **Mesa:** verificar sozinha, perguntar antes de arrumar e a partir de quantos arquivos soltos.
+- **Pomodoro:** duração do foco e das pausas, pausa longa a cada N focos, som e focos concluídos hoje.
+- **Sobre.**
+
 ## Menu 🐾 (barra de menus)
 Chamar a Zara · Seguir o mouse sempre · Dormir · Acordar · Brincar ·
-Arrumar a Mesa agora · Desfazer última arrumação · Perguntar antes de arrumar ·
-Verificar a Mesa sozinha · Arrumar quando tiver… (5/10/15/25 arquivos) · Tamanho · Sair
+Começar foco · Pular para a próxima etapa · Parar Pomodoro ·
+Arrumar a Mesa agora · Desfazer última arrumação · Preferências… · Sair
 
 ## Abrir sozinha ao ligar o Mac
 Ajustes do Sistema → Geral → Itens de Início → `+` → escolha o Zara.app.
@@ -44,5 +63,8 @@ Ajustes do Sistema → Geral → Itens de Início → `+` → escolha o Zara.app
 ## Arquivos
 - `assets/` sprite sheet (48×48 por quadro) + JSON das animações + prévia
 - `src/draw_zara.py` gera o sprite sheet (python3 + Pillow)
-- `src/main.swift` o app (comportamento, animação, menu)
+- `src/main.swift` o app (comportamento, animação, monitores, menu)
+- `src/settings.swift` configurações salvas (fonte única para o app e a janela de Preferências)
+- `src/preferences.swift` janela de Preferências em SwiftUI
+- `src/pomodoro.swift` lógica do Pomodoro (focos, pausas e ciclos)
 - `src/organizer.swift` arrumação da Mesa e balão de fala
