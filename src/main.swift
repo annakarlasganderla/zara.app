@@ -3,6 +3,7 @@
 // dorme em cima do Dock, se espreguiça, brinca e persegue o cursor.
 
 import AppKit
+import Combine
 import ImageIO
 
 // MARK: - Sprite sheet
@@ -137,6 +138,7 @@ final class PetView: NSView {
 enum PetState {
     case idle, walk, run, sit, sleep, jump, play, stretch, chase, dragged, fall, land
     case goCenter, asking, organizing   // arrumação da Mesa
+    case goSpot                         // vai para um canto (Pomodoro)
 }
 
 final class Pet: NSObject {
@@ -164,8 +166,27 @@ final class Pet: NSObject {
     var speed: CGFloat = 0
     var vy: CGFloat = 0
 
+    // configurações (janela de Preferências)
+    let settings: ZaraSettings
+    private var subscriptions = Set<AnyCancellable>()
+    var followMouse: Bool { get { settings.followMouse } set { settings.followMouse = newValue } }
+    var askBeforeOrganizing: Bool { settings.askBeforeOrganizing }
+    var autoCheckDesktop: Bool { settings.autoCheckDesktop }
+    var messyThreshold: Int { settings.messyThreshold }
+    /// velocidade relativa ao tamanho e à preferência do usuário
+    var spd: CGFloat { scale / 3 * CGFloat(settings.speed) }
+
+    // telas
+    var screen: NSScreen = NSScreen.main ?? NSScreen.screens[0]
+
+    // Pomodoro
+    let pomodoro: Pomodoro
+    var onStatusText: ((String) -> Void)?
+    private var lastStatus = ""
+    var focusing: Bool { pomodoro.isFocus }
+    var onBreak: Bool { pomodoro.isBreak }
+
     // mouse
-    var followMouse = false
     var chaseUntil = 0.0
     var lastMouse = NSPoint.zero
     var lastMouseMove = 0.0
@@ -180,9 +201,6 @@ final class Pet: NSObject {
     // arrumação da Mesa
     let organizer = DesktopOrganizer()
     let bubble = Bubble()
-    var askBeforeOrganizing = true
-    var autoCheckDesktop = true
-    var messyThreshold = 10
     var nextDesktopCheck = 20.0
     var snoozeUntil = 0.0
     var organizeAfterWalk = false
@@ -194,9 +212,11 @@ final class Pet: NSObject {
     var lastTick = CACurrentMediaTime()
     var timer: Timer?
 
-    init(sheet: SpriteSheet, scale: CGFloat) {
+    init(sheet: SpriteSheet, settings: ZaraSettings) {
         self.sheet = sheet
-        self.scale = scale
+        self.settings = settings
+        self.scale = CGFloat(settings.scale)
+        self.pomodoro = Pomodoro(settings: settings)
         let size = Pet.windowSize(sheet: sheet, scale: scale)
         window = PetPanel(contentRect: NSRect(origin: .zero, size: size),
                           styleMask: [.borderless, .nonactivatingPanel],
@@ -223,6 +243,12 @@ final class Pet: NSObject {
         window.orderFrontRegardless()
 
         enter(.stretch)   // ela acorda se espreguiçando
+
+        settings.$scale.dropFirst().receive(on: RunLoop.main)
+            .sink { [weak self] v in self?.setScale(CGFloat(v)) }
+            .store(in: &subscriptions)
+        NotificationCenter.default.addObserver(self, selector: #selector(screensChanged),
+                                               name: NSApplication.didChangeScreenParametersNotification, object: nil)
         let t = Timer(timeInterval: 1.0 / 60.0, target: self, selector: #selector(tick), userInfo: nil, repeats: true)
         RunLoop.main.add(t, forMode: .common)
         timer = t
@@ -247,22 +273,80 @@ final class Pet: NSObject {
 
     // MARK: tela
 
-    func currentScreen() -> NSScreen {
-        let c = NSPoint(x: pos.x + width / 2, y: pos.y + 10)
-        return NSScreen.screens.first { $0.frame.contains(c) } ?? NSScreen.main ?? NSScreen.screens[0]
-    }
+    /// A tela em que a Zara está agora.
+    func currentScreen() -> NSScreen { screen }
 
     /// Chão = topo do Dock (ou base da tela se o Dock estiver escondido).
     func groundY() -> CGFloat {
-        currentScreen().visibleFrame.minY - 2 * scale
+        screen.visibleFrame.minY - 2 * scale
+    }
+
+    static func screenID(_ s: NSScreen) -> UInt32 {
+        (s.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value ?? 0
+    }
+
+    /// Duas telas encostadas lado a lado (a Zara consegue passar de uma para a outra).
+    static func sideBySide(_ a: NSRect, _ b: NSRect) -> Bool {
+        let touch = abs(a.maxX - b.minX) < 2 || abs(b.maxX - a.minX) < 2
+        let overlapY = min(a.maxY, b.maxY) - max(a.minY, b.minY) > 0
+        return touch && overlapY
+    }
+
+    /// As telas por onde ela pode andar: a atual e as que estão encostadas nela, em sequência.
+    func walkableScreens() -> [NSScreen] {
+        guard settings.multiMonitor else { return [screen] }
+        var chain = [screen]
+        var ids: Set<UInt32> = [Pet.screenID(screen)]
+        var grew = true
+        while grew {
+            grew = false
+            for s in NSScreen.screens where !ids.contains(Pet.screenID(s)) {
+                if chain.contains(where: { Pet.sideBySide($0.frame, s.frame) }) {
+                    chain.append(s)
+                    ids.insert(Pet.screenID(s))
+                    grew = true
+                }
+            }
+        }
+        return chain.sorted { $0.frame.minX < $1.frame.minX }
+    }
+
+    func walkRange() -> ClosedRange<CGFloat> {
+        let screens = walkableScreens()
+        let minX = screens.map { $0.visibleFrame.minX }.min() ?? screen.visibleFrame.minX
+        let maxX = (screens.map { $0.visibleFrame.maxX }.max() ?? screen.visibleFrame.maxX) - width
+        return minX...max(minX, maxX)
+    }
+
+    /// Atualiza a tela atual quando ela atravessa para outro monitor (ou é arrastada).
+    func refreshScreen() {
+        let cx = pos.x + width / 2
+        if state == .dragged || state == .fall {
+            let c = NSPoint(x: cx, y: pos.y + 20 * scale)
+            if let s = NSScreen.screens.first(where: { $0.frame.contains(c) }) { screen = s }
+            return
+        }
+        if cx >= screen.frame.minX && cx < screen.frame.maxX { return }
+        if let s = walkableScreens().first(where: { cx >= $0.frame.minX && cx < $0.frame.maxX }) { screen = s }
+    }
+
+    /// Um monitor foi conectado, desconectado ou mudou de posição.
+    @objc func screensChanged() {
+        let id = Pet.screenID(screen)
+        screen = NSScreen.screens.first { Pet.screenID($0) == id } ?? NSScreen.main ?? NSScreen.screens[0]
+        let c = NSPoint(x: pos.x + width / 2, y: pos.y + 10 * scale)
+        if !NSScreen.screens.contains(where: { $0.frame.insetBy(dx: -4, dy: -40).contains(c) }) {
+            pos.x = screen.visibleFrame.midX - width / 2   // o monitor dela sumiu: volta para a tela principal
+        }
+        if state != .dragged && state != .fall { pos.y = groundY() }
+        clampX()
+        window.setFrameOrigin(pos)
     }
 
     func clampX() {
-        let vf = currentScreen().visibleFrame
-        let minX = vf.minX - 2 * scale
-        let maxX = vf.maxX - width + 2 * scale
-        if pos.x < minX { pos.x = minX }
-        if pos.x > maxX { pos.x = maxX }
+        if state == .dragged { return }   // no colo ela vai para onde você levar
+        let r = walkRange()
+        pos.x = min(max(pos.x, r.lowerBound - 2 * scale), r.upperBound + 2 * scale)
     }
 
     // MARK: animação
@@ -307,9 +391,9 @@ final class Pet: NSObject {
         case .idle:
             setAnim("idle", restart: true); stateLimit = .random(in: 2...5)
         case .walk:
-            setAnim("walk"); speed = 55 * scale / 3; pickTarget(far: false)
+            setAnim("walk"); speed = 55 * spd; pickTarget(far: false)
         case .run:
-            setAnim("run"); speed = 210 * scale / 3; pickTarget(far: true)
+            setAnim("run"); speed = 210 * spd; pickTarget(far: true)
         case .sit:
             setAnim("sit", restart: true); stateLimit = .random(in: 5...10)
         case .sleep:
@@ -334,17 +418,22 @@ final class Pet: NSObject {
             facingLeft = targetX < pos.x
             let far = abs(targetX - pos.x) > 350
             setAnim(far ? "run" : "walk")
-            speed = (far ? 210 : 70) * scale / 3
+            speed = (far ? 210 : 70) * spd
         case .asking:
             setAnim("sit", restart: true); stateLimit = 45
         case .organizing:
-            setAnim("run"); speed = 190 * scale / 3; pickOrganizeTarget()
+            setAnim("run"); speed = 190 * spd; pickOrganizeTarget()
+        case .goSpot:
+            facingLeft = targetX < pos.x
+            let far = abs(targetX - pos.x) > 350
+            setAnim(far ? "run" : "walk")
+            speed = (far ? 210 : 70) * spd
         }
     }
 
     func pickTarget(far: Bool) {
-        let vf = currentScreen().visibleFrame
-        let minX = vf.minX, maxX = vf.maxX - width
+        let r = walkRange()
+        let minX = r.lowerBound, maxX = r.upperBound
         var t: CGFloat
         if far {
             t = CGFloat.random(in: minX...maxX)
@@ -367,16 +456,18 @@ final class Pet: NSObject {
     }
 
     func decide() {
+        // foco do Pomodoro: fica quietinha no canto dela
+        if focusing { enter(Double.random(in: 0...1) < 0.3 ? .sleep : .sit); return }
         if chaseActive { enter(.chase); return }
         let mouseRecent = clock - lastMouseMove < 1.5
-        if mouseRecent && cursorIsNear() && Double.random(in: 0...1) < 0.55 {
+        if settings.chaseCursor && mouseRecent && cursorIsNear() && Double.random(in: 0...1) < 0.55 {
             chaseUntil = clock + 8
             enter(.chase)
             return
         }
-        let options: [(PetState, Double)] = [
-            (.walk, 32), (.idle, 16), (.sit, 16), (.run, 7), (.play, 8), (.jump, 6), (.stretch, 5),
-        ]
+        let options: [(PetState, Double)] = onBreak
+            ? [(.play, 30), (.run, 15), (.jump, 15), (.walk, 20), (.idle, 8)]   // pausa: hora de brincar
+            : [(.walk, 32), (.idle, 16), (.sit, 16), (.run, 7), (.play, 8), (.jump, 6), (.stretch, 5)]
         let total = options.reduce(0) { $0 + $1.1 }
         var r = Double.random(in: 0..<total)
         for (s, w) in options {
@@ -397,7 +488,11 @@ final class Pet: NSObject {
 
     func update(_ dt: Double) {
         let onGround = state != .dragged && state != .fall
-        if onGround { pos.y = groundY() }
+        if onGround {
+            let g = groundY()
+            if g < pos.y - 4 { enter(.fall) }   // o chão do outro monitor é mais baixo: ela pula para baixo
+            else { pos.y = g }
+        }
 
         switch state {
         case .idle:
@@ -409,7 +504,7 @@ final class Pet: NSObject {
             }
 
         case .sit:
-            if chaseActive && clock - lastMouseMove < 0.5 { enter(.chase); break }
+            if !focusing && chaseActive && clock - lastMouseMove < 0.5 { enter(.chase); break }
             if stateTime > stateLimit {
                 let userAway = clock - lastMouseMove > 60
                 if Double.random(in: 0...1) < (userAway ? 0.85 : 0.35) { enter(.sleep) } else { decide() }
@@ -420,7 +515,7 @@ final class Pet: NSObject {
 
         case .jump:
             if (1...4).contains(frame) {
-                pos.x += (facingLeft ? -1 : 1) * 70 * scale / 3 * CGFloat(dt)
+                pos.x += (facingLeft ? -1 : 1) * 70 * spd * CGFloat(dt)
             }
             if animDone { chaseActive ? enter(.chase) : enter(.idle) }
 
@@ -456,6 +551,12 @@ final class Pet: NSObject {
 
         case .organizing:
             if moveToward(targetX, speed: speed, dt: dt) { pickOrganizeTarget() }
+
+        case .goSpot:
+            if moveToward(targetX, speed: speed, dt: dt) {
+                facingLeft = pos.x + width / 2 > screen.visibleFrame.midX   // olha para o meio da tela
+                enter(.sit)
+            }
         }
         clampX()
     }
@@ -474,10 +575,10 @@ final class Pet: NSObject {
 
         if dist > 150 {
             setAnim("run")
-            _ = moveToward(target, speed: 230 * scale / 3, dt: dt)
+            _ = moveToward(target, speed: 230 * spd, dt: dt)
         } else if dist > 6 {
             setAnim("walk")
-            _ = moveToward(target, speed: 80 * scale / 3, dt: dt)
+            _ = moveToward(target, speed: 80 * spd, dt: dt)
         } else {
             facingLeft = !goRight
             let height = m.y - g
@@ -554,6 +655,10 @@ final class Pet: NSObject {
 
     func clicked() {
         heartTime = 1.3
+        if focusing {
+            bubble.show("Shh… estamos focando! 🤫 Faltam \(pomodoro.clockText() ?? "")", hideAfter: 2.5, now: clock)
+            return
+        }
         clickTimes = clickTimes.filter { clock - $0 < 1.5 } + [clock]
         if clickTimes.count >= 3 {
             // muitos carinhos: crise de alegria!
@@ -563,7 +668,7 @@ final class Pet: NSObject {
         }
         switch state {
         case .sleep: enter(.stretch)
-        case .jump, .stretch, .asking, .organizing, .goCenter: break
+        case .jump, .stretch, .asking, .organizing, .goCenter, .goSpot: break
         default: Bool.random() ? enter(.jump) : enter(.play)
         }
     }
@@ -579,6 +684,8 @@ final class Pet: NSObject {
         heartTime = max(0, heartTime - dt)
 
         trackMouse()
+        refreshScreen()
+        pomodoroTick()
         desktopTick()
         update(dt)
         advanceAnim(dt)
@@ -593,6 +700,75 @@ final class Pet: NSObject {
         if let t = bubble.hideAt, clock > t { bubble.hide() }
         let headX = pos.x + (facingLeft ? 14 : 34) * scale
         bubble.follow(anchor: NSPoint(x: headX, y: pos.y + 41 * scale), screen: currentScreen().visibleFrame)
+    }
+
+    // MARK: Pomodoro
+
+    func pomodoroTick() {
+        if let event = pomodoro.tick() { handle(event) }
+        let text = pomodoro.clockText().map { (focusing ? "🐾 " : "🎾 ") + $0 } ?? "🐾"
+        if text != lastStatus {
+            lastStatus = text
+            onStatusText?(text)
+        }
+    }
+
+    func startFocus() {
+        pomodoro.startFocus()
+        chaseUntil = 0
+        if !organizing && state != .dragged && state != .fall {
+            // vai para um canto e senta
+            targetX = walkRangeOfScreen().upperBound - 16 * scale
+            enter(.goSpot)
+        }
+        bubble.show("Hora de focar! 🤫 Fico aqui quietinha por \(settings.focusMinutes) min.", hideAfter: 4, now: clock)
+    }
+
+    func skipPomodoroStep() {
+        if let event = pomodoro.skip() { handle(event) }
+    }
+
+    func stopPomodoro() {
+        guard pomodoro.isRunning else { return }
+        pomodoro.stop()
+        bubble.show("Pomodoro encerrado. Bom trabalho! 🐶", hideAfter: 3, now: clock)
+        if state == .sit || state == .sleep { enter(.stretch) }
+    }
+
+    func handle(_ event: Pomodoro.Event) {
+        let free = state != .dragged && state != .fall && !organizing
+        switch event {
+        case .focusEnded(let long):
+            playSound()
+            heartTime = 1.3
+            if free { enter(state == .sleep ? .stretch : .jump) }
+            let minutes = long ? settings.longBreakMinutes : settings.shortBreakMinutes
+            let msg = long
+                ? "Uhuu, \(pomodoro.cyclesDone) focos seguidos! 🎉 Pausa longa de \(minutes) min. Bora brincar? 🎾"
+                : "Foco concluído! ✨ Pausa de \(minutes) min. Bora brincar? 🎾"
+            bubble.show(msg, buttons: [("Pular pausa", { [weak self] in self?.skipPomodoroStep() })],
+                        hideAfter: 10, now: clock)
+        case .breakEnded:
+            playSound()
+            if free { enter(.sit) }
+            bubble.show("Fim da pausa! Bora focar de novo? 💪",
+                        buttons: [("Agora não", { [weak self] in self?.stopPomodoro() }),
+                                  ("Focar!", { [weak self] in self?.startFocus() })],
+                        hideAfter: Pomodoro.waitSeconds, now: clock)
+        case .waitExpired:
+            bubble.hide()
+        }
+    }
+
+    /// Faixa por onde ela anda só dentro da tela atual (para escolher o canto do foco).
+    func walkRangeOfScreen() -> ClosedRange<CGFloat> {
+        let vf = screen.visibleFrame
+        return vf.minX...max(vf.minX, vf.maxX - width)
+    }
+
+    func playSound() {
+        guard settings.pomodoroSound else { return }
+        NSSound(named: "Glass")?.play()
     }
 
     // MARK: arrumar a Mesa
@@ -613,7 +789,7 @@ final class Pet: NSObject {
     }
 
     func checkDesktop() {
-        guard !busyWithDesktop, clock >= snoozeUntil else { return }
+        guard !busyWithDesktop, !focusing, clock >= snoozeUntil else { return }
         guard ![PetState.sleep, .dragged, .fall].contains(state) else { return }
         guard let n = try? organizer.looseFiles().count, n >= messyThreshold else { return }
         pendingCount = n
@@ -716,14 +892,16 @@ extension Array {
 
 // MARK: - App
 
-final class AppDelegate: NSObject, NSApplicationDelegate {
+final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
+    let settings = ZaraSettings.shared
+    let preferences = PreferencesWindowController()
     var pet: Pet!
     var statusItem: NSStatusItem!
     var followItem: NSMenuItem!
-    var sizeItems: [NSMenuItem] = []
-    var askItem: NSMenuItem!
-    var autoItem: NSMenuItem!
-    var thresholdItems: [NSMenuItem] = []
+    var focusItem: NSMenuItem!
+    var skipItem: NSMenuItem!
+    var stopItem: NSMenuItem!
+    var todayItem: NSMenuItem!
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         guard let sheet = loadSheet() else {
@@ -734,13 +912,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             NSApp.terminate(nil)
             return
         }
-        let saved = UserDefaults.standard.double(forKey: "scale")
-        pet = Pet(sheet: sheet, scale: saved > 0 ? CGFloat(saved) : 3)
-        let d = UserDefaults.standard
-        if d.object(forKey: "askBeforeOrganizing") != nil { pet.askBeforeOrganizing = d.bool(forKey: "askBeforeOrganizing") }
-        if d.object(forKey: "autoCheckDesktop") != nil { pet.autoCheckDesktop = d.bool(forKey: "autoCheckDesktop") }
-        if d.integer(forKey: "messyThreshold") > 0 { pet.messyThreshold = d.integer(forKey: "messyThreshold") }
+        pet = Pet(sheet: sheet, settings: settings)
         buildMenu()
+        pet.onStatusText = { [weak self] text in self?.statusItem.button?.title = text }
     }
 
     func loadSheet() -> SpriteSheet? {
@@ -758,8 +932,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         statusItem.button?.title = "🐾"
         let menu = NSMenu()
+        menu.autoenablesItems = false
+        menu.delegate = self
 
-        func add(_ title: String, _ sel: Selector, _ key: String = "") -> NSMenuItem {
+        func add(_ title: String, _ sel: Selector?, _ key: String = "") -> NSMenuItem {
             let it = NSMenuItem(title: title, action: sel, keyEquivalent: key)
             it.target = self
             menu.addItem(it)
@@ -773,76 +949,48 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         _ = add("Brincar", #selector(playZara))
         menu.addItem(.separator())
 
-        _ = add("Arrumar a Mesa agora", #selector(organizeNow))
-        _ = add("Desfazer última arrumação", #selector(undoOrganize))
-        askItem = add("Perguntar antes de arrumar", #selector(toggleAsk))
-        askItem.state = pet.askBeforeOrganizing ? .on : .off
-        autoItem = add("Verificar a Mesa sozinha", #selector(toggleAuto))
-        autoItem.state = pet.autoCheckDesktop ? .on : .off
-        let thMenu = NSMenu()
-        for n in [5, 10, 15, 25] {
-            let it = NSMenuItem(title: "\(n) arquivos soltos", action: #selector(setThreshold(_:)), keyEquivalent: "")
-            it.target = self
-            it.representedObject = n
-            it.state = n == pet.messyThreshold ? .on : .off
-            thMenu.addItem(it)
-            thresholdItems.append(it)
-        }
-        let thRoot = NSMenuItem(title: "Arrumar quando tiver…", action: nil, keyEquivalent: "")
-        thRoot.submenu = thMenu
-        menu.addItem(thRoot)
+        todayItem = add("Pomodoro", nil)
+        todayItem.isEnabled = false
+        focusItem = add("Começar foco", #selector(startFocus))
+        skipItem = add("Pular para a próxima etapa", #selector(skipStep))
+        stopItem = add("Parar Pomodoro", #selector(stopPomodoro))
         menu.addItem(.separator())
 
-        let sizeMenu = NSMenu()
-        for (title, s) in [("Pequena", 2.0), ("Média", 3.0), ("Grande", 4.0), ("Gigante", 6.0)] {
-            let it = NSMenuItem(title: title, action: #selector(setSize(_:)), keyEquivalent: "")
-            it.target = self
-            it.representedObject = s
-            it.state = abs(Double(pet.scale) - s) < 0.01 ? .on : .off
-            sizeMenu.addItem(it)
-            sizeItems.append(it)
-        }
-        let sizeRoot = NSMenuItem(title: "Tamanho", action: nil, keyEquivalent: "")
-        sizeRoot.submenu = sizeMenu
-        menu.addItem(sizeRoot)
+        _ = add("Arrumar a Mesa agora", #selector(organizeNow))
+        _ = add("Desfazer última arrumação", #selector(undoOrganize))
         menu.addItem(.separator())
+        _ = add("Preferências…", #selector(openPreferences), ",")
         _ = add("Sair", #selector(quit), "q")
         statusItem.menu = menu
     }
 
+    /// Atualiza marcas e textos do menu sempre que ele abre.
+    func menuNeedsUpdate(_ menu: NSMenu) {
+        settings.refreshToday()
+        followItem.state = settings.followMouse ? .on : .off
+        let running = pet.pomodoro.isRunning
+        let n = settings.focusToday
+        todayItem.title = n == 1 ? "Pomodoro · 1 foco hoje" : "Pomodoro · \(n) focos hoje"
+        focusItem.title = "Começar foco (\(settings.focusMinutes) min)"
+        focusItem.isEnabled = !pet.pomodoro.isFocus
+        skipItem.isEnabled = running
+        stopItem.isEnabled = running
+    }
+
     @objc func callZara() { pet.callHere() }
     @objc func toggleFollow() {
-        pet.followMouse.toggle()
-        followItem.state = pet.followMouse ? .on : .off
-        if pet.followMouse { pet.callHere() }
+        settings.followMouse.toggle()
+        if settings.followMouse { pet.callHere() }
     }
-    @objc func sleepZara() { pet.sleepNow(); followItem.state = .off }
+    @objc func sleepZara() { pet.sleepNow() }
     @objc func wakeZara() { pet.wakeUp() }
     @objc func playZara() { pet.heartTime = 1.3; pet.enter(.play) }
-    @objc func setSize(_ sender: NSMenuItem) {
-        guard let s = sender.representedObject as? Double else { return }
-        pet.setScale(CGFloat(s))
-        UserDefaults.standard.set(s, forKey: "scale")
-        for it in sizeItems { it.state = (it === sender) ? .on : .off }
-    }
+    @objc func startFocus() { pet.startFocus() }
+    @objc func skipStep() { pet.skipPomodoroStep() }
+    @objc func stopPomodoro() { pet.stopPomodoro() }
     @objc func organizeNow() { pet.organizeNow() }
     @objc func undoOrganize() { pet.undoOrganize() }
-    @objc func toggleAsk() {
-        pet.askBeforeOrganizing.toggle()
-        askItem.state = pet.askBeforeOrganizing ? .on : .off
-        UserDefaults.standard.set(pet.askBeforeOrganizing, forKey: "askBeforeOrganizing")
-    }
-    @objc func toggleAuto() {
-        pet.autoCheckDesktop.toggle()
-        autoItem.state = pet.autoCheckDesktop ? .on : .off
-        UserDefaults.standard.set(pet.autoCheckDesktop, forKey: "autoCheckDesktop")
-    }
-    @objc func setThreshold(_ sender: NSMenuItem) {
-        guard let n = sender.representedObject as? Int else { return }
-        pet.messyThreshold = n
-        UserDefaults.standard.set(n, forKey: "messyThreshold")
-        for it in thresholdItems { it.state = (it === sender) ? .on : .off }
-    }
+    @objc func openPreferences() { preferences.show(settings: settings) }
     @objc func quit() { NSApp.terminate(nil) }
 }
 
